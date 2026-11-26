@@ -253,6 +253,15 @@ TEST_CASE("World: a dead snake drops one food item per body point, inside the ma
     }
 }
 
+TEST_CASE("World: dead snakes stop dropping food once the world holds kFoodCap items") {
+    World w(1, 0);
+    for (size_t i = 0; i < World::kFoodCap - 5; ++i) w.spawnFood({100.f, 100.f});
+    uint32_t id = w.addSnakeAt({3900.f, 2000.f}, 0.f);
+    feed(w, id, 5);  // 15 body points by the time it reaches the wall
+    REQUIRE(tickUntilDead(w, id, 100));
+    CHECK(w.food().size() == World::kFoodCap);  // only 5 of the 15 points could drop food
+}
+
 // ---------- World: snake-vs-snake collisions ----------
 
 TEST_CASE("World: a snake that runs into another snake's body dies, the other survives") {
