@@ -1,0 +1,12 @@
+{
+  "name": "snake-bots",
+  "private": true,
+  "description": "Load tester: connects many fake players to the real server and measures it.",
+  "scripts": {
+    "test": "node --test loadtest.test.js",
+    "series": "mkdir -p results && for n in 10 50 100 150; do node loadtest.js --spawn-server --bots $n --duration 30 --json results/bots-$n.json || exit 1; done && node summarize.js results/*.json"
+  },
+  "dependencies": {
+    "ws": "8.22.0"
+  }
+}
