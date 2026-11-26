@@ -34,7 +34,8 @@ public:
     static constexpr float kEatRadius = 40.f;       // distance from head to eat food
     static constexpr float kBoostCostPerSec = 2.f;  // length lost per second
     static constexpr int kMinLength = 10;
-    static constexpr size_t kFoodTarget = 2000;      // total number of food items in the world
+    static constexpr size_t kFoodTarget = 2000;  // total number of food items in the world
+    static constexpr size_t kFoodCap = 4000;  // dead snakes stop dropping food at this many items
     static constexpr float kCollisionRadius = 18.f;  // head this close to another snake is a crash
     static constexpr float kSpawnClearance = 300.f;  // spawn at least this far from living snakes
 
@@ -198,11 +199,13 @@ private:
         return false;
     }
 
-    // marks the snake dead and drops one food item on each of its body points
+    // marks the snake dead and drops one food item on each of its body points, unless the world
+    // already holds kFoodCap items (otherwise constant deaths flood the world with food)
     void kill(Snake &s) {
         s.alive = false;
         s.boosting = false;
         for (const point &p : s.body) {
+            if (food_.size() >= kFoodCap) break;
             spawnFood({std::clamp(p.x, 0.f, kWidth), std::clamp(p.y, 0.f, kHeight)});
         }
         deaths_.push_back(s.id);
