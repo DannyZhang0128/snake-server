@@ -4,7 +4,7 @@ Tester: ________   Date: ________   Commit: ________
 
 Setup: server running (`cd server && ./server`), page server running
 (`cd client && python3 -m http.server 8000`), browser at http://localhost:8000.
-Steps 7 to 9 and 13 to 18 need two browser tabs (or windows) open at the same time.
+Steps 7 to 9 and 13 to 19 need two browser tabs (or windows) open at the same time.
 
 | # | Step | Expected result | Result (pass/fail, notes) |
 |---|---|---|---|
@@ -26,6 +26,8 @@ Steps 7 to 9 and 13 to 18 need two browser tabs (or windows) open at the same ti
 | 16 | Wait a second, then click (or press Space or Enter) | A new snake appears at length 10 in a different spot, and the overlay disappears | |
 | 17 | Look at where a snake died, then drive over that spot | Food dots mark the old body, and each one eaten adds 1 length | |
 | 18 | Steer your snake in a tight circle so its head crosses its own body | Nothing happens: a snake never dies from hitting itself | |
+| 19 | With two tabs, drive one snake more than about 1,000 units away from the other (about 5 seconds of straight driving) | The far snake disappears from the other tab; it comes back when you get close again | |
+| 20 | Watch the edges of your window while driving across the map | Snakes and food appear and disappear outside the visible window, never popping in or out inside it | |
 
 ## Failures found and follow-ups
 
