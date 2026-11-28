@@ -69,13 +69,15 @@ test("welcome message carries the player id and the map size", async () => {
   client.ws.close();
 });
 
-test("world state includes the player's own snake and the food", async () => {
+test("world state includes the player's own snake and only the food near it", async () => {
   const client = await connect();
   await waitFor(() => mySnake(client), 2000, "our snake to appear in the state");
   const me = mySnake(client);
   assert.ok(me.len >= 10);
   assert.ok(me.p.length >= 1);
-  assert.equal(client.state.food.length, 2000);
+  // the world holds 2000 food items, but a client only gets the ones near its snake
+  assert.ok(client.state.food.length > 0 && client.state.food.length < 2000,
+    `expected some but not all food, got ${client.state.food.length}`);
   client.ws.close();
 });
 
@@ -145,18 +147,39 @@ test("connections from an unknown origin are rejected with HTTP 403", async () =
     2000, "the server to log the rejection");
 });
 
-test("two players see each other, and a disconnect removes the snake", async () => {
+test("the server counts players joining and leaving", async () => {
   const a = await connect();
   const b = await connect();
   await waitFor(() => a.welcome && b.welcome, 2000, "both welcome messages");
-  await waitFor(() => a.state && a.state.snakes.some((s) => s.id === b.welcome.id), 3000, "A to see B's snake");
+  const count = (what) => () => {
+    const m = new RegExp(`player ${b.welcome.id} ${what} \\((\\d+) snakes\\)`).exec(serverLog);
+    return m && Number(m[1]);
+  };
+  const joined = await waitFor(count("joined"), 2000, "the join to be logged");
   b.ws.close();
-  await waitFor(() => a.state && !a.state.snakes.some((s) => s.id === b.welcome.id), 3000, "B's snake to disappear");
+  const left = await waitFor(count("left"), 2000, "the leave to be logged");
+  assert.equal(left, joined - 1);
   a.ws.close();
 });
 
-test("a snake that hits the wall dies, is announced to clients, and can respawn", async () => {
+test("each client only receives the snakes and food near its own snake", async () => {
+  const clients = [];
+  for (let i = 0; i < 25; i++) clients.push(await connect());
+  await waitFor(() => clients.every((c) => mySnake(c)), 5000, "every client to receive its state");
+
+  // 25 snakes are spread over the map, so no client is close enough to see all of them
+  for (const c of clients) {
+    assert.ok(mySnake(c), "a client always sees its own snake");
+    assert.ok(c.state.food.length < 2000, "a client never gets all the food");
+  }
+  const mostSeen = Math.max(...clients.map((c) => c.state.snakes.length));
+  assert.ok(mostSeen < 25, `one client saw ${mostSeen} of 25 snakes`);
+  clients.forEach((c) => c.ws.close());
+});
+
+test("a snake that hits the wall dies, is told so, and can respawn", async () => {
   const client = await connect();
+  const observer = await connect(); // must NOT be told about the other player's death
   await waitFor(() => mySnake(client), 2000, "our snake to appear in the state");
 
   // Head straight for the nearest wall (at most about 10 seconds away at base speed).
@@ -177,5 +200,7 @@ test("a snake that hits the wall dies, is announced to clients, and can respawn"
   await waitFor(() => mySnake(client), 3000, "our snake to respawn");
   // It restarts at length 10, but may already have eaten a food item by the time we look.
   assert.ok(mySnake(client).len >= 10);
+  assert.ok(!observer.deadIds.includes(client.welcome.id), "deaths are only sent to the player who died");
   client.ws.close();
+  observer.ws.close();
 });

@@ -16,9 +16,16 @@ constexpr int kTickIntervalMs = 1000 / kTickHz;
 
 // ---- Networking ----
 constexpr int kDefaultPort = 9001;
-constexpr std::string_view kStateTopic = "state";
 // Text message a dead player sends to play again.
 constexpr std::string_view kRespawnMessage = "respawn";
+
+// ---- What each client can see (interest management) ----
+// A client only receives the snakes and food near its own snake: everything within this distance
+// of it. The box has to be at least as big as the client's canvas (a client wider than 2000 pixels
+// would see empty strips at the sides).
+constexpr float kViewHalfWidth = 1000.f;
+constexpr float kViewHalfHeight = 650.f;
+constexpr float kViewCellSize = 100.f;  // food is sent in whole grid cells of this size
 // Websites allowed to open a WebSocket to us (comma-separated, exact match).
 // Override with the ALLOWED_ORIGINS environment variable.
 constexpr std::string_view kDefaultAllowedOrigins = "http://localhost:8000,http://127.0.0.1:8000";
