@@ -1,7 +1,7 @@
 // Tests for the load tester's pure helpers. Run with `npm test` in bots/ (or `make test-bots`).
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { wrap, mulberry32, parseServerLogLine, parseArgs, mean, max } = require("./loadtest.js");
+const { wrap, mulberry32, classify, parseServerLogLine, parseArgs, mean, max } = require("./loadtest.js");
 const { summarize } = require("./summarize.js");
 
 test("wrap keeps angles inside [-pi, pi)", () => {
@@ -66,4 +66,12 @@ test("summarize sorts by bot count and marks a saturated load generator", () => 
   assert.match(rows[0], /OK \|$/);
   assert.match(rows[1], /^\| 100\/100 \|/);
   assert.match(rows[1], /SATURATED \|$/);
+});
+
+test("classify tells welcome, state and dead frames apart from the first byte", () => {
+  assert.equal(classify(Buffer.from([1, 1, 7, 0, 0, 0, 0xa0, 0x0f, 0xa0, 0x0f])), "welcome");
+  assert.equal(classify(Buffer.from([2, 0, 0, 0, 0])), "state");
+  assert.equal(classify(Buffer.from([3, 7, 0, 0, 0])), "dead");
+  assert.equal(classify(Buffer.from([9])), "other");
+  assert.equal(classify(Buffer.alloc(0)), "other");
 });

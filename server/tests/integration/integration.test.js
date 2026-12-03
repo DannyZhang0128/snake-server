@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const path = require("node:path");
 const WebSocket = require("ws");
+const { decodeServerMessage, encodeInput, encodeRespawn } = require("../../../client/protocol.js");
 
 const PORT = 20000 + Math.floor(Math.random() * 20000); // random, so reruns don't collide
 const URL = `ws://127.0.0.1:${PORT}`;
@@ -31,11 +32,13 @@ async function waitFor(fn, ms, what) {
 function connect(options) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(URL, options);
-    const client = { ws, welcome: null, state: null, closed: false, deadIds: [] };
-    ws.on("message", (data) => {
-      const msg = JSON.parse(data.toString());
+    const client = { ws, welcome: null, state: null, closed: false, deadIds: [], stateBytes: 0, badFrames: 0 };
+    ws.on("message", (data, isBinary) => {
+      // decoded with the same code the browser uses; a frame it can't read is counted as bad
+      const msg = isBinary ? decodeServerMessage(data) : null;
+      if (!msg) { client.badFrames++; return; }
       if (msg.t === "welcome") client.welcome = msg;
-      else if (msg.t === "state") client.state = msg;
+      else if (msg.t === "state") { client.state = msg; client.stateBytes = data.length; }
       else if (msg.t === "dead") client.deadIds.push(msg.id);
     });
     ws.on("close", () => { client.closed = true; });
@@ -64,6 +67,7 @@ test("welcome message carries the player id and the map size", async () => {
   const client = await connect();
   await waitFor(() => client.welcome, 2000, "the welcome message");
   assert.ok(client.welcome.id > 0);
+  assert.equal(client.welcome.version, 1);
   assert.equal(client.welcome.w, 4000);
   assert.equal(client.welcome.h, 4000);
   client.ws.close();
@@ -78,6 +82,9 @@ test("world state includes the player's own snake and only the food near it", as
   // the world holds 2000 food items, but a client only gets the ones near its snake
   assert.ok(client.state.food.length > 0 && client.state.food.length < 2000,
     `expected some but not all food, got ${client.state.food.length}`);
+  // a binary state message for one player is small (the old JSON text was about 16 KB)
+  assert.ok(client.stateBytes < 4000, `state message was ${client.stateBytes} bytes`);
+  assert.equal(client.badFrames, 0);
   client.ws.close();
 });
 
@@ -88,7 +95,7 @@ test("the snake steers toward the heading the client sends", async () => {
   // Pick the direction with plenty of room so the snake can't hit a wall during the test.
   const goEast = mySnake(client).p[0][0] < 2000;
   const angle = goEast ? 0 : Math.PI;
-  client.ws.send(`${angle.toFixed(3)},0`);
+  client.ws.send(encodeInput(angle, false));
 
   await sleep(2000); // a half-turn takes at most ~0.8 s at the server's turn rate
   const a = mySnake(client).p[0];
@@ -105,14 +112,39 @@ test("the snake steers toward the heading the client sends", async () => {
 test("malformed input is ignored, counted, and does not drop the connection", async () => {
   const client = await connect();
   await waitFor(() => client.welcome, 2000, "the welcome message");
-  for (const bad of ["garbage", "nan,0", "1.5,2", "999,0"]) client.ws.send(bad);
+  const bad = [
+    "garbage",                // a text frame
+    "1.5708,1",               // the old text input format
+    Buffer.from([1, 0, 0]),   // an input frame one byte short
+    Buffer.from([1, 0, 0, 2]), // boost must be 0 or 1
+    Buffer.from([9, 0, 0, 0]), // the right length, an unknown type
+    Buffer.from([2, 0]),      // a respawn frame with a stray byte
+    "\u0001\u0000\u0000\u0000", // the bytes of a valid input frame, but sent as a text frame
+  ];
+  for (const frame of bad) client.ws.send(frame);
 
   // The server prints its rejected-input counter once per second.
   await waitFor(() => {
     const matches = [...serverLog.matchAll(/rejected (\d+)/g)];
-    return matches.length && Number(matches[matches.length - 1][1]) >= 4;
-  }, 3000, "the rejected counter to reach 4");
+    return matches.length && Number(matches[matches.length - 1][1]) >= 7;
+  }, 3000, "the rejected counter to reach 7");
   assert.equal(client.closed, false);
+  client.ws.close();
+});
+
+test("valid input and respawn frames are not counted as rejected", async () => {
+  const lastRejected = () => {
+    const matches = [...serverLog.matchAll(/rejected (\d+)/g)];
+    return matches.length ? Number(matches[matches.length - 1][1]) : 0;
+  };
+  const client = await connect();
+  await waitFor(() => mySnake(client), 2000, "our snake to appear in the state");
+  await sleep(1200); // let a stats line with the current count be printed first
+  const before = lastRejected();
+  for (let i = 0; i < 20; i++) client.ws.send(encodeInput(i * 0.3, i % 2 === 0));
+  client.ws.send(encodeRespawn()); // ignored because the snake is alive, but a valid frame
+  await sleep(2300); // at least two more stats lines
+  assert.equal(lastRejected(), before);
   client.ws.close();
 });
 
@@ -191,12 +223,12 @@ test("a snake that hits the wall dies, is told so, and can respawn", async () =>
     { angle: Math.PI / 2, distance: 4000 - y },
   ];
   const nearest = walls.sort((a, b) => a.distance - b.distance)[0];
-  client.ws.send(`${nearest.angle.toFixed(3)},0`);
+  client.ws.send(encodeInput(nearest.angle, false));
 
   await waitFor(() => client.deadIds.includes(client.welcome.id), 20000, "the dead message");
   await waitFor(() => client.state && !mySnake(client), 2000, "our snake to leave the world state");
 
-  client.ws.send("respawn");
+  client.ws.send(encodeRespawn());
   await waitFor(() => mySnake(client), 3000, "our snake to respawn");
   // It restarts at length 10, but may already have eaten a food item by the time we look.
   assert.ok(mySnake(client).len >= 10);

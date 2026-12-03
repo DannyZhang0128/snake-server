@@ -8,14 +8,16 @@
 // Without it, point --url at a server you started yourself; you then only get the client-side
 // numbers and read the server's tick times from its log.
 //
-// The bots deliberately do not parse the big state messages (that would make this program the
-// bottleneck). They only count bytes and watch the small welcome and dead messages.
+// The bots speak the same binary protocol as the browser, using the browser's own encoder from
+// client/protocol.js. They deliberately do not decode the big state messages (that would make this
+// program the bottleneck): they only count bytes and watch the small welcome and dead messages.
 "use strict";
 
 const { spawn, execSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const { performance, monitorEventLoopDelay } = require("node:perf_hooks");
+const { encodeInput, encodeRespawn, decodeServerMessage } = require("../client/protocol.js");
 
 const INPUT_INTERVAL_MS = 50; // a real client sends its heading 20 times per second
 const STALL_MS = 100; // two missed ticks in a row feel like a stall to a player
@@ -41,6 +43,17 @@ function mulberry32(seed) {
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+// Tells what kind of server message a frame is from its first byte alone (1 welcome, 2 state,
+// 3 dead), so a big state message never has to be decoded.
+function classify(data) {
+  switch (data[0]) {
+    case 1: return "welcome";
+    case 2: return "state";
+    case 3: return "dead";
+    default: return "other";
+  }
 }
 
 // Reads one line of the server's once-per-second stats log, e.g.
@@ -174,9 +187,8 @@ async function main(opts) {
     ws.on("message", (data) => {
       const now = performance.now();
       if (measuring) stats.bytes += data.length;
-      // Every server message looks like {"t":"<type>",...}; the first letter of the type is byte 6.
-      const kind = data[6];
-      if (kind === 0x73) { // "state"
+      const kind = classify(data);
+      if (kind === "state") {
         if (measuring) {
           stats.stateMsgs++;
           if (bot.lastState) {
@@ -186,13 +198,15 @@ async function main(opts) {
           }
         }
         bot.lastState = now;
-      } else if (kind === 0x77) { // "welcome"
-        bot.id = JSON.parse(data.toString()).id;
-      } else if (kind === 0x64) { // "dead"
-        if (JSON.parse(data.toString()).id === bot.id) {
+      } else if (kind === "welcome") {
+        const message = decodeServerMessage(data);
+        if (message) bot.id = message.id;
+      } else if (kind === "dead") {
+        const message = decodeServerMessage(data);
+        if (message && message.id === bot.id) {
           if (measuring) stats.deaths++;
           if (opts.respawn) {
-            setTimeout(() => { if (bot.open) bot.ws.send("respawn"); }, RESPAWN_DELAY_MS);
+            setTimeout(() => { if (bot.open) bot.ws.send(encodeRespawn()); }, RESPAWN_DELAY_MS);
           }
         }
       }
@@ -221,7 +235,7 @@ async function main(opts) {
       if (!bot.open || bot.id === null) continue;
       bot.angle = wrap(bot.angle + (rng() - 0.5) * 0.4);
       if (rng() < 0.01) bot.boost = !bot.boost;
-      bot.ws.send(bot.angle.toFixed(3) + "," + (bot.boost ? 1 : 0));
+      bot.ws.send(encodeInput(bot.angle, bot.boost));
     }
   }, INPUT_INTERVAL_MS);
 
@@ -321,4 +335,4 @@ if (require.main === module) {
   main(opts).then(() => process.exit(0), (err) => { console.error("load test failed: " + err.message); process.exit(1); });
 }
 
-module.exports = { wrap, mulberry32, parseServerLogLine, parseArgs, mean, max };
+module.exports = { wrap, mulberry32, classify, parseServerLogLine, parseArgs, mean, max };

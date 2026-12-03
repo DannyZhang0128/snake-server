@@ -10,6 +10,7 @@
 </head>
 <body>
 <canvas id="c"></canvas>
+<script src="protocol.js"></script>
 <script>
 const canvas = document.getElementById("c");
 const ctx = canvas.getContext("2d");
@@ -23,6 +24,7 @@ let myId = null;
 const world = {w: 4000, h: 4000};
 let state = null;  //latest "state" message from the server
 let connected = false;
+let protocolError = false;  //the server speaks a different protocol version than this page
 let dead = false;              //true from our "dead" message until we are back in the world state
 let deadAt = 0;                //when we died, so a stray click can't respawn us instantly
 let camX = null, camY = null;  //last known head position, so the camera stays put after we die
@@ -39,13 +41,17 @@ setInterval(() => {
 const portParam = new URLSearchParams(location.search).get("port");
 const port = /^\d{1,5}$/.test(portParam || "") ? portParam : "9001";
 const ws = new WebSocket("ws://" + location.hostname + ":" + port);
+ws.binaryType = "arraybuffer";  //the server sends binary frames, see protocol.js
 ws.onopen = () => {connected = true;};
 ws.onclose = () => {connected = false;};
 ws.onmessage = (e) => {
-  rxBytes += e.data.length;
+  if(typeof e.data === "string") return;  //the server only sends binary frames
+  rxBytes += e.data.byteLength;
   rxMsgs++;
-  const m = JSON.parse(e.data);
+  const m = decodeServerMessage(e.data);
+  if(!m) return;  //malformed or unknown frame: ignore it
   if(m.t === "welcome") {
+    if(m.version !== PROTOCOL_VERSION) {protocolError = true; ws.close(); return;}
     myId = m.id; world.w = m.w; world.h = m.h;
   } 
   else if(m.t === "state") {
@@ -69,7 +75,7 @@ addEventListener("mousemove", (e) => {
 //that was boosting when we died from respawning us instantly
 function tryRespawn() {
   if(dead && performance.now() - deadAt > 800 && ws.readyState === WebSocket.OPEN) {
-    ws.send("respawn");
+    ws.send(encodeRespawn());
   }
 }
 addEventListener("mousedown", () => {if(dead) tryRespawn(); else boost = true;});
@@ -85,7 +91,7 @@ addEventListener("keyup", (e) => {if (e.code === "Space") boost = false;});
 //send the current input 20 times per second
 setInterval(() => {
   if(ws.readyState === WebSocket.OPEN) {
-    ws.send(angle.toFixed(3) + "," + (boost ? 1 : 0));
+    ws.send(encodeInput(angle, boost));
   }
 }, 50);
 
@@ -96,7 +102,7 @@ function drawHud(me) {
   ctx.fillStyle = "#fff";
   ctx.font = "14px monospace";
   const lines = [
-    connected ? "connected" : "DISCONNECTED",
+    protocolError ? "PROTOCOL MISMATCH: reload the page" : connected ? "connected" : "DISCONNECTED",
     me ? "length: " + me.len : dead ? "you died" : "waiting for server...",
     "rx: " + rate.msgs + " msg/s, " + rate.kb.toFixed(1) + " KB/s",
   ];
