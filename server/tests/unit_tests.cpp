@@ -13,8 +13,8 @@
 
 #include "config.h"
 #include "grid.h"
-#include "input.h"
 #include "origin.h"
+#include "protocol.h"
 #include "state_encoder.h"
 #include "world.h"
 
@@ -105,6 +105,34 @@ TEST_CASE("SpatialGrid: a box query finds exactly what a brute-force scan finds"
         std::sort(candidates.begin(), candidates.end());
         REQUIRE(found == expected);  // nothing missed
         CHECK(std::adjacent_find(candidates.begin(), candidates.end()) == candidates.end());
+    }
+}
+
+TEST_CASE("SpatialGrid: reading by rows finds the same items as reading by cells") {
+    SpatialGrid<GridItem> grid(4000.f, 4000.f, 100.f);
+    std::mt19937 rng(321);
+    std::uniform_real_distribution<float> coord(-200.f, 4200.f);
+    std::uniform_real_distribution<float> extent(0.f, 1500.f);
+    for (int i = 0; i < 4000; ++i) {
+        const float x = coord(rng), y = coord(rng);
+        grid.add(x, y, {x, y, i});
+    }
+    grid.build();
+    for (int q = 0; q < 300; ++q) {
+        const float x0 = coord(rng), y0 = coord(rng);
+        const float x1 = x0 + extent(rng), y1 = y0 + extent(rng);
+        std::vector<int> byCell, byRow;
+        grid.forEachInBox(x0, y0, x1, y1, [&](const GridItem &it) {
+            byCell.push_back(it.id);
+            return false;
+        });
+        grid.forEachRowSpan(x0, y0, x1, y1, [&](std::span<const GridItem> items, size_t first) {
+            for (const GridItem &it : items) byRow.push_back(it.id);
+            CHECK(first + items.size() <= grid.size());
+        });
+        std::sort(byCell.begin(), byCell.end());
+        std::sort(byRow.begin(), byRow.end());
+        REQUIRE(byRow == byCell);
     }
 }
 
@@ -604,74 +632,253 @@ TEST_CASE("World: respawn does nothing for a living snake or an unknown id") {
     CHECK(distance(before, snakeById(w, id).head) == doctest::Approx(0.f));
 }
 
+// ---------- protocol: numbers and what clients send ----------
+
+static std::string bytes(std::initializer_list<int> values) {
+    std::string out;
+    for (int v : values) out.push_back(static_cast<char>(v));
+    return out;
+}
+
+static std::string inputFrame(uint16_t angleValue, uint8_t boost) {
+    std::string frame;
+    putU8(frame, kClientInput);
+    putU16(frame, angleValue);
+    putU8(frame, boost);
+    return frame;
+}
+
+TEST_CASE("protocol: numbers are written little-endian and read back") {
+    std::string s;
+    putU8(s, 0xAB);
+    putU16(s, 0x1234);
+    putU32(s, 0x01020304);
+    putI8(s, -10);
+    CHECK(s == bytes({0xAB, 0x34, 0x12, 0x04, 0x03, 0x02, 0x01, 0xF6}));
+    CHECK(getU8(s, 0) == 0xAB);
+    CHECK(getU16(s, 1) == 0x1234);
+    setU16(s, 1, 0xBEEF);
+    CHECK(getU16(s, 1) == 0xBEEF);
+}
+
+TEST_CASE("protocol: angles survive encoding with at most one step of error, even far past pi") {
+    const float step = kTwoPi / 65536.f;
+    for (int i = -3000; i <= 3000; ++i) {
+        const float angle = static_cast<float>(i) * 0.001f;
+        const float decoded = decodeAngle(encodeAngle(angle));
+        CHECK(std::fabs(std::remainder(decoded - angle, kTwoPi)) <= step);  // as headings
+    }
+    CHECK(encodeAngle(-kPi) == 0);
+    CHECK(encodeAngle(std::nanf("")) == 0);
+    CHECK(encodeAngle(INFINITY) == 0);
+}
+
+TEST_CASE("parseClientMessage accepts a well-formed input frame") {
+    ClientMessage m = parseClientMessage(inputFrame(encodeAngle(1.5708f), 1));
+    CHECK(m.kind == ClientMessage::Kind::Input);
+    CHECK(m.angle == doctest::Approx(1.5708f).epsilon(1e-4));
+    CHECK(m.boost);
+
+    m = parseClientMessage(inputFrame(encodeAngle(-3.14f), 0));
+    CHECK(m.kind == ClientMessage::Kind::Input);
+    CHECK(m.angle == doctest::Approx(-3.14f).epsilon(1e-4));
+    CHECK_FALSE(m.boost);
+
+    for (uint32_t v : {0u, 1u, 32767u, 32768u, 65535u}) {  // every angle value is valid
+        CHECK(parseClientMessage(inputFrame(static_cast<uint16_t>(v), 0)).kind ==
+              ClientMessage::Kind::Input);
+    }
+}
+
+TEST_CASE("parseClientMessage accepts the respawn frame") {
+    CHECK(parseClientMessage(bytes({2})).kind == ClientMessage::Kind::Respawn);
+}
+
+TEST_CASE("parseClientMessage rejects every malformed frame") {
+    const std::vector<std::string> bad = {
+        "",                        // empty
+        bytes({1}),                // input type, but only the type byte
+        bytes({1, 0, 0}),          // one byte too short
+        bytes({1, 0, 0, 0, 0}),    // one byte too long
+        bytes({1, 0, 0, 2}),       // boost must be 0 or 1
+        bytes({1, 0, 0, 255}),     // boost must be 0 or 1
+        bytes({2, 0}),             // respawn with a stray byte
+        bytes({0}),                // unknown type
+        bytes({3}),                // a type the server sends, not a client
+        bytes({9, 0, 0, 0}),       // the right length but the wrong type
+        "1.5708,1",                // the old text input format
+        "respawn",                 // the old text respawn message
+        std::string(200, '\x01'),  // far too long
+    };
+    for (const auto &frame : bad) {
+        CHECK_MESSAGE(parseClientMessage(frame).kind == ClientMessage::Kind::Invalid,
+                      "should reject a frame of " << frame.size() << " bytes");
+    }
+}
+
+TEST_CASE("protocol: welcome and dead messages have exactly the documented bytes") {
+    CHECK(welcomeMessage(0x01020304, 4000, 4000) ==
+          bytes({1, kProtocolVersion, 0x04, 0x03, 0x02, 0x01, 0xA0, 0x0F, 0xA0, 0x0F}));
+    CHECK(deadMessage(7) == bytes({3, 7, 0, 0, 0}));
+}
+
 // ---------- StateEncoder ----------
 
-static bool hasSnake(const std::string &message, uint32_t id) {
-    return message.find("{\"id\":" + std::to_string(id) + ",") != std::string::npos;
-}
+struct DecodedSnake {
+    uint32_t id = 0;
+    int length = 0;
+    std::vector<std::pair<int, int>> points;
+};
+struct DecodedState {
+    std::vector<DecodedSnake> snakes;
+    std::vector<std::pair<int, int>> food;
+};
 
-static size_t countOf(const std::string &text, const std::string &part) {
-    size_t count = 0;
-    for (size_t pos = text.find(part); pos != std::string::npos; pos = text.find(part, pos + 1)) {
-        ++count;
+// A second, independent reader of the state message, written from docs/protocol.md rather than
+// from the encoder. It also checks that no bytes are missing or left over.
+static DecodedState decodeState(const std::string &msg) {
+    DecodedState out;
+    REQUIRE(msg.size() >= 5);
+    size_t at = 0;
+    REQUIRE(getU8(msg, at++) == kServerState);
+    const int snakeCount = getU16(msg, at);
+    at += 2;
+    for (int i = 0; i < snakeCount; ++i) {
+        REQUIRE(at + 12 <= msg.size());
+        DecodedSnake s;
+        s.id = getU16(msg, at) | (static_cast<uint32_t>(getU16(msg, at + 2)) << 16);
+        s.length = getU16(msg, at + 4);
+        const int pointCount = getU16(msg, at + 6);
+        at += 8;
+        REQUIRE(pointCount >= 1);
+        int x = getU16(msg, at), y = getU16(msg, at + 2);
+        at += 4;
+        s.points.push_back({x, y});
+        for (int k = 1; k < pointCount; ++k) {
+            REQUIRE(at + 2 <= msg.size());
+            x += static_cast<int8_t>(getU8(msg, at));
+            y += static_cast<int8_t>(getU8(msg, at + 1));
+            at += 2;
+            s.points.push_back({x, y});
+        }
+        out.snakes.push_back(s);
     }
-    return count;
+    REQUIRE(at + 2 <= msg.size());
+    const int foodCount = getU16(msg, at);
+    at += 2;
+    REQUIRE(at + 4 * static_cast<size_t>(foodCount) == msg.size());  // nothing left over
+    for (int i = 0; i < foodCount; ++i) {
+        out.food.push_back({getU16(msg, at), getU16(msg, at + 2)});
+        at += 4;
+    }
+    return out;
 }
 
-// how many food items a state message contains
-static size_t foodIn(const std::string &message) {
-    const std::string key = "\"food\":[";
-    const size_t start = message.find(key) + key.size();
-    const std::string list = message.substr(start, message.size() - start - 2);  // drop "]}"
-    return list.empty() ? 0 : countOf(list, "],[") + 1;
+static const DecodedSnake *findDecoded(const DecodedState &state, uint32_t id) {
+    for (const auto &s : state.snakes) {
+        if (s.id == id) return &s;
+    }
+    return nullptr;
 }
 
-TEST_CASE("StateEncoder: the message has the exact format the client expects") {
+static bool hasFood(const DecodedState &state, int x, int y) {
+    return std::find(state.food.begin(), state.food.end(), std::make_pair(x, y)) !=
+           state.food.end();
+}
+
+// prepares an encoder for the world and returns the message for a client looking at (cx, cy)
+static std::string encodeView(StateEncoder &enc, const World &w, float cx, float cy) {
+    enc.prepare(w);
+    std::string out;
+    enc.encodeFor(cx, cy, out);
+    return out;
+}
+
+TEST_CASE("StateEncoder: an empty world is a 5-byte message") {
     World w(1, 0);
     StateEncoder enc;
-    std::string out;
-    enc.prepare(w);
-    enc.encodeFor(2000.f, 2000.f, out);
-    CHECK(out == R"({"t":"state","snakes":[],"food":[]})");
+    CHECK(encodeView(enc, w, 2000.f, 2000.f) == bytes({2, 0, 0, 0, 0}));
+}
 
+TEST_CASE(
+    "StateEncoder: a single point snake and two food items have exactly the documented bytes") {
+    World w(1, 0);
     w.addSnakeAt({1000.5f, 2000.9f}, 0.f);
     w.spawnFood({1100.f, 2000.f});
     w.spawnFood({1100.f, 2050.f});  // same grid cell as the first one
-    enc.prepare(w);
-    enc.encodeFor(1000.f, 2000.f, out);
-    CHECK(
-        out ==
-        R"({"t":"state","snakes":[{"id":1,"len":10,"p":[[1000,2000]]}],"food":[[1100,2000],[1100,2050]]})");
+    StateEncoder enc;
+    CHECK(encodeView(enc, w, 1000.f, 2000.f) ==
+          bytes({0x02,                       // state
+                 0x01, 0x00,                 // one snake
+                 0x01, 0x00, 0x00, 0x00,     //   id 1
+                 0x0A, 0x00,                 //   length 10
+                 0x01, 0x00,                 //   one point
+                 0xE8, 0x03, 0xD0, 0x07,     //   head at (1000, 2000)
+                 0x02, 0x00,                 // two food items
+                 0x4C, 0x04, 0xD0, 0x07,     //   (1100, 2000)
+                 0x4C, 0x04, 0x02, 0x08}));  //   (1100, 2050)
 }
 
-TEST_CASE("StateEncoder: a client sees snakes inside its view box and not those outside it") {
+TEST_CASE("StateEncoder: body points are written as steps from the point before") {
+    World w(1, 0);
+    w.addSnakeAt({1000.f, 1000.f}, 0.f);  // heading east at 10 units per tick
+    w.tick(kDt);
+    w.tick(kDt);  // the snake now has 3 points: (1020, 1000), (1010, 1000), (1000, 1000)
+    StateEncoder enc;
+    CHECK(encodeView(enc, w, 1000.f, 1000.f) ==
+          bytes({0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,  // id 1
+                 0x0A, 0x00,                                // length 10
+                 0x03, 0x00,                                // three points
+                 0xFC, 0x03, 0xE8, 0x03,                    // head at (1020, 1000)
+                 0xF6, 0x00,                                // then a step of (-10, 0)
+                 0xF6, 0x00,                                // and again (-10, 0)
+                 0x00, 0x00}));                             // no food
+}
+
+TEST_CASE("StateEncoder: a client sees snakes in its view and not those far outside it") {
     World w(1, 0);
     uint32_t a = w.addSnakeAt({2000.f, 2000.f}, 0.f);
-    uint32_t b = w.addSnakeAt({3500.f, 2000.f}, 0.f);  // 1500 units east: outside the +-1000 box
-    uint32_t c = w.addSnakeAt({2000.f, 2690.f}, 0.f);  // 690 units south: just outside +-650
+    uint32_t b =
+        w.addSnakeAt({3500.f, 2000.f}, 0.f);  // 1500 units east: well outside the +-1000 box
+    uint32_t c = w.addSnakeAt({2000.f, 2800.f}, 0.f);  // 800 units south: past the +-650 box
     uint32_t d = w.addSnakeAt({2800.f, 2000.f}, 0.f);  // 800 units east: inside the +-1000 box
-    uint32_t e = w.addSnakeAt({3030.f, 2000.f}, 0.f);  // 1030 units east: just outside +-1000
+    uint32_t e = w.addSnakeAt({3150.f, 2000.f}, 0.f);  // 1150 units east: past the +-1000 box
     StateEncoder enc;
-    enc.prepare(w);
-    std::string out;
 
-    enc.encodeFor(2000.f, 2000.f, out);
-    CHECK(hasSnake(out, a));
-    CHECK_FALSE(hasSnake(out, b));
-    CHECK_FALSE(hasSnake(out, c));  // inside a grid cell the box touches, but outside the box
-    CHECK(hasSnake(out, d));
-    CHECK_FALSE(hasSnake(out, e));
+    DecodedState view = decodeState(encodeView(enc, w, 2000.f, 2000.f));
+    CHECK(findDecoded(view, a));
+    CHECK_FALSE(findDecoded(view, b));
+    CHECK_FALSE(findDecoded(view, c));
+    CHECK(findDecoded(view, d));
+    CHECK_FALSE(findDecoded(view, e));
 
-    enc.encodeFor(3500.f, 2000.f, out);
-    CHECK_FALSE(hasSnake(out, a));
-    CHECK(hasSnake(out, b));
+    view = decodeState(encodeView(enc, w, 3500.f, 2000.f));
+    CHECK_FALSE(findDecoded(view, a));
+    CHECK(findDecoded(view, b));
 
-    enc.encodeFor(2750.f, 2000.f, out);  // halfway between a and b: both are 750 away
-    CHECK(hasSnake(out, a));
-    CHECK(hasSnake(out, b));
+    view = decodeState(encodeView(enc, w, 2750.f, 2000.f));  // halfway: a and b are 750 away
+    CHECK(findDecoded(view, a));
+    CHECK(findDecoded(view, b));
 }
 
-TEST_CASE("StateEncoder: a snake with only its tail in view is sent in full") {
+TEST_CASE("StateEncoder: the view is rounded out to whole grid cells") {
+    World w(1, 0);
+    w.addSnakeAt({2000.f, 2000.f}, 0.f);                      // the viewer's own snake
+    uint32_t south = w.addSnakeAt({2000.f, 2690.f}, 0.f);     // 40 units past the +-650 box...
+    uint32_t east = w.addSnakeAt({3030.f, 2000.f}, 0.f);      // ...and 30 past the +-1000 box,
+    uint32_t farSouth = w.addSnakeAt({2000.f, 2710.f}, 0.f);  // but in the next cell: not sent
+    w.spawnFood({2000.f, 2690.f});
+    w.spawnFood({2000.f, 2710.f});
+    StateEncoder enc;
+    const DecodedState view = decodeState(encodeView(enc, w, 2000.f, 2000.f));
+    CHECK(findDecoded(view, south));  // ...in a cell the box touches, so they are sent
+    CHECK(findDecoded(view, east));
+    CHECK_FALSE(findDecoded(view, farSouth));
+    CHECK(hasFood(view, 2000, 2690));
+    CHECK_FALSE(hasFood(view, 2000, 2710));
+}
+
+TEST_CASE("StateEncoder: a snake with only its tail in view is sent in full, once") {
     World w(1, 0);
     uint32_t id = w.addSnakeAt({500.f, 2000.f}, 0.f);
     feed(w, id, 90);  // length 100
@@ -682,14 +889,12 @@ TEST_CASE("StateEncoder: a snake with only its tail in view is sent in full") {
     REQUIRE(s.head.x - tailX > 900.f);
 
     StateEncoder enc;
-    enc.prepare(w);
-    std::string out;
-    enc.encodeFor(tailX - 990.f, 2000.f, out);  // the view box ends 10 units past the tail
-    REQUIRE(hasSnake(out, id));
-    CHECK(countOf(out, "{\"id\":" + std::to_string(id) + ",") == 1);  // not once per body point
-    const std::string head = "[" + std::to_string(static_cast<int>(s.head.x)) + "," +
-                             std::to_string(static_cast<int>(s.head.y)) + "]";
-    CHECK(out.find(head) != std::string::npos);  // the head is far outside the box but is sent
+    // the view box ends 10 units past the tail, so only the last two points are inside it
+    DecodedState view = decodeState(encodeView(enc, w, tailX - 990.f, 2000.f));
+    REQUIRE(view.snakes.size() == 1);  // once, not once per point in view
+    REQUIRE(view.snakes[0].points.size() == 100);
+    CHECK(view.snakes[0].points[0] ==
+          std::make_pair(static_cast<int>(s.head.x), static_cast<int>(s.head.y)));  // the far head
 }
 
 TEST_CASE("StateEncoder: a client gets food near it and not food far away") {
@@ -699,12 +904,10 @@ TEST_CASE("StateEncoder: a client gets food near it and not food far away") {
     w.spawnFood({3600.f, 2000.f});  // 1600 units east: far
     w.spawnFood({2000.f, 3300.f});  // 1300 units south: far (the vertical limit is smaller)
     StateEncoder enc;
-    enc.prepare(w);
-    std::string out;
-    enc.encodeFor(2000.f, 2000.f, out);
-    CHECK(out.find("[2300,2100]") != std::string::npos);
-    CHECK(out.find("[3600,2000]") == std::string::npos);
-    CHECK(out.find("[2000,3300]") == std::string::npos);
+    const DecodedState view = decodeState(encodeView(enc, w, 2000.f, 2000.f));
+    CHECK(hasFood(view, 2300, 2100));
+    CHECK_FALSE(hasFood(view, 3600, 2000));
+    CHECK_FALSE(hasFood(view, 2000, 3300));
 }
 
 TEST_CASE("StateEncoder: dead snakes are not sent") {
@@ -712,10 +915,7 @@ TEST_CASE("StateEncoder: dead snakes are not sent") {
     uint32_t id = w.addSnakeAt({3900.f, 2000.f}, 0.f);
     REQUIRE(tickUntilDead(w, id, 100));
     StateEncoder enc;
-    enc.prepare(w);
-    std::string out;
-    enc.encodeFor(3950.f, 2000.f, out);
-    CHECK_FALSE(hasSnake(out, id));
+    CHECK_FALSE(findDecoded(decodeState(encodeView(enc, w, 3950.f, 2000.f)), id));
 }
 
 TEST_CASE("StateEncoder: a client in the corner of a busy map gets only a fraction of it") {
@@ -730,14 +930,11 @@ TEST_CASE("StateEncoder: a client in the corner of a busy map gets only a fracti
         }
     }
     StateEncoder enc;
-    enc.prepare(w);
-    std::string out;
-    enc.encodeFor(300.f, 300.f, out);
-    const size_t snakesSent = countOf(out, "{\"id\":");
-    CHECK(snakesSent > 0);
-    CHECK(snakesSent < snakes / 4);
-    CHECK(foodIn(out) > 0);
-    CHECK(foodIn(out) < 2000 / 4);
+    const DecodedState view = decodeState(encodeView(enc, w, 300.f, 300.f));
+    CHECK(view.snakes.size() > 0);
+    CHECK(view.snakes.size() < snakes / 4);
+    CHECK(view.food.size() > 0);
+    CHECK(view.food.size() < 2000 / 4);
 }
 
 TEST_CASE("StateEncoder: prepare discards what the previous tick contained") {
@@ -745,70 +942,91 @@ TEST_CASE("StateEncoder: prepare discards what the previous tick contained") {
     uint32_t a = w.addSnakeAt({2000.f, 2000.f}, 0.f);
     uint32_t b = w.addSnakeAt({2200.f, 2000.f}, 0.f);
     StateEncoder enc;
-    enc.prepare(w);
-    std::string out;
-    enc.encodeFor(2000.f, 2000.f, out);
-    REQUIRE(hasSnake(out, a));
-    REQUIRE(hasSnake(out, b));
+    DecodedState view = decodeState(encodeView(enc, w, 2000.f, 2000.f));
+    REQUIRE(findDecoded(view, a));
+    REQUIRE(findDecoded(view, b));
     w.removeSnake(b);
-    enc.prepare(w);
-    enc.encodeFor(2000.f, 2000.f, out);
-    CHECK(hasSnake(out, a));
-    CHECK_FALSE(hasSnake(out, b));
+    view = decodeState(encodeView(enc, w, 2000.f, 2000.f));
+    CHECK(findDecoded(view, a));
+    CHECK_FALSE(findDecoded(view, b));
 }
 
-// ---------- parseInput ----------
+TEST_CASE("StateEncoder: what a client decodes is exactly what the world contained") {
+    // snakes wander, eat, boost and crash for a while; every tick, the message for one client
+    // must decode to precisely the snakes and food in that client's view
+    World w(1, 600);
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<float> pos(1700.f, 2300.f), ang(-kPi, kPi);
+    std::vector<uint32_t> ids;
+    for (int i = 0; i < 40; ++i) ids.push_back(w.addSnakeAt({pos(rng), pos(rng)}, ang(rng)));
+    StateEncoder enc;
+    int snakesChecked = 0, boostedSteps = 0;
+    size_t foodChecked = 0;
+    for (int t = 0; t < 150; ++t) {
+        for (uint32_t id : ids) {
+            if (rng() % 8 == 0) w.setInput(id, ang(rng), rng() % 3 == 0);  // often boosting
+        }
+        w.tick(kDt);
+        w.takeDeaths();
 
-TEST_CASE("parseInput accepts well-formed input") {
-    float angle = 0.f;
-    bool boost = false;
+        const std::string message = encodeView(enc, w, 2000.f, 2000.f);
+        const DecodedState view = decodeState(message);
+        // the view is the box rounded out to whole grid cells
+        const int lastCell = static_cast<int>(World::kWidth / kViewCellSize) - 1;
+        auto cell = [&](float v) {
+            return std::clamp(static_cast<int>(std::floor(v / kViewCellSize)), 0, lastCell);
+        };
+        const int c0 = cell(2000.f - kViewHalfWidth), c1 = cell(2000.f + kViewHalfWidth);
+        const int r0 = cell(2000.f - kViewHalfHeight), r1 = cell(2000.f + kViewHalfHeight);
+        auto cellInView = [&](float x, float y) {
+            return cell(x) >= c0 && cell(x) <= c1 && cell(y) >= r0 && cell(y) <= r1;
+        };
 
-    CHECK(parseInput("1.5708,1", angle, boost));
-    CHECK(angle == doctest::Approx(1.5708f));
-    CHECK(boost);
+        // the food that must be in the message: every item in a cell of the view
+        std::vector<std::pair<int, int>> expectedFood, actualFood = view.food;
+        for (const auto &f : w.food()) {
+            if (cellInView(f.x, f.y)) {
+                expectedFood.push_back({static_cast<int>(f.x), static_cast<int>(f.y)});
+            }
+        }
+        std::sort(expectedFood.begin(), expectedFood.end());
+        std::sort(actualFood.begin(), actualFood.end());
+        REQUIRE(actualFood == expectedFood);
+        foodChecked += expectedFood.size();
 
-    CHECK(parseInput("-3.14,0", angle, boost));
-    CHECK(angle == doctest::Approx(-3.14f));
-    CHECK_FALSE(boost);
+        size_t expectedSnakes = 0;
+        for (const Snake &s : w.snakes()) {
+            bool inView = false;
+            for (const auto &p : s.body) {
+                if (cellInView(p.x, p.y)) inView = true;
+            }
+            if (!s.alive || !inView) {
+                CHECK_FALSE(findDecoded(view, s.id));
+                continue;
+            }
+            ++expectedSnakes;
+            const DecodedSnake *d = findDecoded(view, s.id);
+            REQUIRE(d != nullptr);
+            CHECK(d->length == s.length);
+            REQUIRE(d->points.size() == s.body.size());
+            for (size_t k = 0; k < s.body.size(); ++k) {
+                REQUIRE(d->points[k] == std::make_pair(static_cast<int>(s.body[k].x),
+                                                       static_cast<int>(s.body[k].y)));
+                if (k > 0 && std::abs(d->points[k].first - d->points[k - 1].first) > 15)
+                    ++boostedSteps;
+            }
+            ++snakesChecked;
+        }
+        CHECK(view.snakes.size() == expectedSnakes);
 
-    CHECK(parseInput("0,0", angle, boost));
-    CHECK(parseInput("10,1", angle, boost));  // exactly at the limit
-}
-
-TEST_CASE("parseInput rejects malformed or hostile input") {
-    float angle = 0.f;
-    bool boost = false;
-    const std::vector<std::string> bad = {
-        "",       "garbage", "1.5",   ",1",    "1.5,",   "1.5,2",   "1.5,01", "1.5abc,1", " 1.5,1",
-        "1.5,1 ", "1.5,1,1", "nan,0", "inf,1", "-inf,0", "10.01,0", "999,0",  "-10.5,1",
-    };
-    for (const auto &msg : bad) {
-        CHECK_MESSAGE(!parseInput(msg, angle, boost), "should reject: '" << msg << "'");
+        // the size follows the layout: 5 fixed bytes, 12 + 2 per extra point per snake, 4 per food
+        size_t expectedSize = 5 + 4 * view.food.size();
+        for (const auto &s : view.snakes) expectedSize += 12 + 2 * (s.points.size() - 1);
+        CHECK(message.size() == expectedSize);
     }
-}
-
-TEST_CASE("parseInput rejects over-long messages even if the number is valid") {
-    float angle = 0.f;
-    bool boost = false;
-    std::string longButValid = "0." + std::string(40, '0') + ",1";
-    CHECK(longButValid.size() > kMaxInputBytes);
-    CHECK_FALSE(parseInput(longButValid, angle, boost));
-}
-
-TEST_CASE("parseInput leaves its outputs untouched when it fails") {
-    float angle = 7.f;  // sentinel values
-    bool boost = true;
-    CHECK_FALSE(parseInput("nan,0", angle, boost));
-    CHECK_FALSE(parseInput("1.5,2", angle, boost));
-    CHECK(angle == doctest::Approx(7.f));
-    CHECK(boost);
-}
-
-TEST_CASE("isRespawnRequest accepts only the exact respawn message") {
-    CHECK(isRespawnRequest("respawn"));
-    for (const char *no : {"", "Respawn", "respawn ", " respawn", "respawn,1", "1.5,1"}) {
-        CHECK_MESSAGE(!isRespawnRequest(no), "should not match: '" << no << "'");
-    }
+    CHECK(snakesChecked > 500);  // the scenario really exercises the encoder
+    CHECK(foodChecked > 10000);
+    CHECK(boostedSteps > 0);  // including the 20-unit steps of boosting snakes
 }
 
 // ---------- origin checks ----------

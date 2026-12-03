@@ -8,7 +8,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const HTML = fs.readFileSync(path.join(__dirname, "..", "..", "..", "client", "index.html"), "utf8");
-const SCRIPT = HTML.match(/<script>([\s\S]*)<\/script>/)[1];
+const SCRIPT = HTML.match(/<script>([\s\S]*)<\/script>/)[1];  // the inline script
+const PROTOCOL = fs.readFileSync(path.join(__dirname, "..", "..", "..", "client", "protocol.js"), "utf8");
+const { encodeServerMessage } = require("./frames.js");
 
 // Loads a fresh copy of the client and returns helpers to drive it.
 function loadClient() {
@@ -16,7 +18,8 @@ function loadClient() {
   const sent = [];
   const texts = [];
   const translates = [];
-  const state = { clock: 0, ws: null };
+  const state = { clock: 0, ws: null, closed: false };
+  const intervals = []; // the timers the page set up, so tests can fire them
 
   const ctx = new Proxy({}, {
     get(target, prop) {
@@ -32,6 +35,7 @@ function loadClient() {
   class FakeWebSocket {
     constructor() { this.readyState = 1; state.ws = this; }
     send(message) { sent.push(message); }
+    close() { this.readyState = 3; state.closed = true; }
   }
   FakeWebSocket.OPEN = 1;
 
@@ -43,10 +47,11 @@ function loadClient() {
     WebSocket: FakeWebSocket,
     performance: { now: () => state.clock },
     requestAnimationFrame: () => {},
-    setInterval: () => {},
+    setInterval: (fn, ms) => { intervals.push({ fn, ms }); },
     URLSearchParams, JSON, Math, console,
   };
   vm.createContext(sandbox);
+  vm.runInContext(PROTOCOL, sandbox); // loaded before the inline script, like the <script src> tag
   vm.runInContext(SCRIPT, sandbox);
   state.ws.onopen();
 
@@ -54,12 +59,16 @@ function loadClient() {
     sent,
     texts,
     translates,
-    deliver: (msg) => state.ws.onmessage({ data: JSON.stringify(msg) }),
+    deliver: (msg) => state.ws.onmessage({ data: encodeServerMessage(msg).buffer }),
+    deliverRaw: (data) => state.ws.onmessage({ data }),
+    inputTimer: () => intervals.find((i) => i.ms === 50).fn(),
+    wasClosed: () => state.closed,
+    binaryType: () => state.ws.binaryType,
     frame: () => { texts.length = 0; translates.length = 0; vm.runInContext("draw()", sandbox); },
     fire: (type, event = {}) => (handlers[type] || []).forEach((fn) => fn(event)),
     get: (name) => vm.runInContext(name, sandbox),
     setClock: (ms) => { state.clock = ms; },
-    respawnCount: () => sent.filter((m) => m === "respawn").length,
+    respawnCount: () => sent.filter((f) => f.length === 1 && f[0] === 2).length,
   };
 }
 
@@ -149,4 +158,51 @@ test("while alive a click boosts and never sends respawn", () => {
   c.fire("mousedown");
   assert.equal(c.get("boost"), true);
   assert.equal(c.respawnCount(), 0);
+});
+
+test("the client sends its heading as a 4-byte binary input frame", () => {
+  const c = joinedClient();
+  c.fire("mousemove", { clientX: 500, clientY: 300 }); // right of the screen center: heading 0
+  c.inputTimer();
+  assert.equal(c.sent.length, 1);
+  assert.deepEqual(Array.from(c.sent[0]), [1, 0x00, 0x80, 0]); // type 1, angle 0 is 32768, no boost
+  c.fire("mousedown");
+  c.inputTimer();
+  assert.deepEqual(Array.from(c.sent[1]), [1, 0x00, 0x80, 1]); // now boosting
+});
+
+test("the client sends a 1-byte respawn frame", () => {
+  const c = joinedClient();
+  c.setClock(5000);
+  c.deliver({ t: "dead", id: 7 });
+  c.setClock(6000);
+  c.fire("mousedown");
+  assert.deepEqual(Array.from(c.sent[0]), [2]);
+});
+
+test("a server with a different protocol version is refused", () => {
+  const c = loadClient();
+  c.deliver({ t: "welcome", version: 99, id: 7, w: 4000, h: 4000 });
+  c.frame();
+  assert.equal(c.wasClosed(), true);
+  assert.ok(c.texts.some((t) => t.includes("PROTOCOL MISMATCH")), `HUD text: ${c.texts}`);
+});
+
+test("malformed or text frames are ignored and change nothing", () => {
+  const c = joinedClient();
+  c.frame();
+  const before = c.texts.join("|");
+  c.deliverRaw("a text frame");
+  c.deliverRaw(new Uint8Array([2, 5, 0]).buffer);       // a state frame cut short
+  c.deliverRaw(new Uint8Array([9, 1, 2, 3]).buffer);    // an unknown message type
+  c.deliverRaw(new Uint8Array([3, 7, 0, 0, 0, 0]).buffer); // a dead frame with a stray byte
+  c.frame();
+  assert.equal(c.texts.join("|"), before);
+  assert.equal(c.get("dead"), false);
+});
+
+test("the page asks for binary frames as ArrayBuffers", () => {
+  // without this a real browser delivers frames as Blobs, which the decoder cannot read, and the
+  // page would silently show nothing (the fake WebSocket here can't reproduce that failure)
+  assert.equal(loadClient().binaryType(), "arraybuffer");
 });

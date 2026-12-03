@@ -28,6 +28,7 @@ Steps 7 to 9 and 13 to 19 need two browser tabs (or windows) open at the same ti
 | 18 | Steer your snake in a tight circle so its head crosses its own body | Nothing happens: a snake never dies from hitting itself | |
 | 19 | With two tabs, drive one snake more than about 1,000 units away from the other (about 5 seconds of straight driving) | The far snake disappears from the other tab; it comes back when you get close again | |
 | 20 | Watch the edges of your window while driving across the map | Snakes and food appear and disappear outside the visible window, never popping in or out inside it | |
+| 21 | Open the browser developer tools, go to Network, WS, click the connection, and look at Messages | The frames from the server are binary, each a few KB at most (about 20 per second), and the frames you send are 4 bytes | |
 
 ## Failures found and follow-ups
 

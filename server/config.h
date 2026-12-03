@@ -16,8 +16,9 @@ constexpr int kTickIntervalMs = 1000 / kTickHz;
 
 // ---- Networking ----
 constexpr int kDefaultPort = 9001;
-// Text message a dead player sends to play again.
-constexpr std::string_view kRespawnMessage = "respawn";
+// Websites allowed to open a WebSocket to us (comma-separated, exact match).
+// Override with the ALLOWED_ORIGINS environment variable.
+constexpr std::string_view kDefaultAllowedOrigins = "http://localhost:8000,http://127.0.0.1:8000";
 
 // ---- What each client can see (interest management) ----
 // A client only receives the snakes and food near its own snake: everything within this distance
@@ -26,13 +27,8 @@ constexpr std::string_view kRespawnMessage = "respawn";
 constexpr float kViewHalfWidth = 1000.f;
 constexpr float kViewHalfHeight = 650.f;
 constexpr float kViewCellSize = 100.f;  // food is sent in whole grid cells of this size
-// Websites allowed to open a WebSocket to us (comma-separated, exact match).
-// Override with the ALLOWED_ORIGINS environment variable.
-constexpr std::string_view kDefaultAllowedOrigins = "http://localhost:8000,http://127.0.0.1:8000";
 
-// ---- Input validation and connection limits ----
-constexpr size_t kMaxInputBytes = 32;           // longest valid input is about 8 bytes
-constexpr float kMaxAbsAngle = 10.f;            // valid angles are within +/- pi
+// ---- Connection limits ----
 constexpr unsigned int kMaxPayloadBytes = 64;   // uWebSockets closes connections that exceed this
 constexpr unsigned short kIdleTimeoutSec = 30;  // drop connections that go silent
 

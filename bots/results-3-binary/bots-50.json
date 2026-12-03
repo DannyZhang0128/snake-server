@@ -1,0 +1,33 @@
+{
+  "timestamp": "2026-12-03T20:36:24.015Z",
+  "bots": 50,
+  "connected": 50,
+  "durationSec": 30,
+  "warmupSec": 5,
+  "seed": 1,
+  "server": {
+    "tickAvgMs": 0.7327000000000002,
+    "tickMaxMs": 2.149,
+    "stateMsgBytes": 1977.3333333333333,
+    "snakes": 50,
+    "cpuAvgPct": 2.3638075476722515,
+    "cpuMaxPct": 2.9981866906931014,
+    "rssMaxMB": 4.625,
+    "samples": 30
+  },
+  "clients": {
+    "stateMsgsPerSecPerBot": 20.008435693651098,
+    "receiveKBPerSecPerBot": 38.74435199130657,
+    "receiveMBPerSecTotal": 1.8918140620755164,
+    "stalls": 0,
+    "worstGapMs": 55.59819599999901,
+    "deaths": 242,
+    "disconnects": 0,
+    "errors": 0
+  },
+  "loadgen": {
+    "cpuPct": 6.799765330173073,
+    "eventLoopLagP99Ms": 1.6817910000000005,
+    "ok": true
+  }
+}

@@ -62,6 +62,25 @@ public:
         return false;
     }
 
+    // calls fn(items, firstIndex) once for each ROW of cells that overlaps the box. items is all of
+    // that row's items in the overlapped cells, as one contiguous block (cells in a row sit next to
+    // each other in memory), and firstIndex is the position of its first item among all the items
+    // of the grid in cell order. Much faster than visiting the cells one by one when many cells
+    // are empty or small.
+    template <class F>
+    void forEachRowSpan(float x0, float y0, float x1, float y1, F &&fn) const {
+        const int c0 = clampCol(x0), c1 = clampCol(x1), r0 = clampRow(y0), r1 = clampRow(y1);
+        for (int r = r0; r <= r1; ++r) {
+            const size_t first = start_[static_cast<size_t>(r) * static_cast<size_t>(cols_) + c0];
+            const size_t last =
+                start_[static_cast<size_t>(r) * static_cast<size_t>(cols_) + c1 + 1];
+            fn(std::span<const T>(sorted_.data() + first, last - first), first);
+        }
+    }
+
+    // the index of the cell that contains (x, y), the same one add() files an item under
+    size_t cellIndexOf(float x, float y) const { return cellOf(x, y); }
+
     // calls fn(cellIndex) for every cell that overlaps the box
     template <class F>
     void forEachCellInBox(float x0, float y0, float x1, float y1, F &&fn) const {

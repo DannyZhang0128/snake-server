@@ -9,9 +9,9 @@
 
 #include "App.h"
 #include "config.h"
-#include "input.h"
 #include "log.h"
 #include "origin.h"
+#include "protocol.h"
 #include "state_encoder.h"
 #include "world.h"
 
@@ -47,12 +47,10 @@ static void onTick(struct us_timer_t *) {
 
     // tell each player whose snake died (only that player needs to know)
     for (uint32_t id : game.world.takeDeaths()) {
-        std::string msg = "{\"t\":\"dead\",\"id\":";
-        appendNum(msg, id);
-        msg += '}';
+        const std::string msg = deadMessage(id);
         for (Socket *ws : game.sockets) {
             if (ws->getUserData()->snakeId == id) {
-                ws->send(msg, uWS::OpCode::TEXT);
+                ws->send(msg, uWS::OpCode::BINARY);
                 break;
             }
         }
@@ -68,7 +66,7 @@ static void onTick(struct us_timer_t *) {
             if (!snake) continue;
             // a dead player's view stays where the snake died, like the client's camera does
             game.encoder.encodeFor(snake->head.x, snake->head.y, game.buf);
-            if (ws->send(game.buf, uWS::OpCode::TEXT) == Socket::DROPPED) ++game.droppedSends;
+            if (ws->send(game.buf, uWS::OpCode::BINARY) == Socket::DROPPED) ++game.droppedSends;
             game.bytesSent += game.buf.size();
             ++game.messagesSent;
         }
@@ -126,31 +124,32 @@ int main() {
                  data->snakeId = game.world.addSnake();
                  game.sockets.push_back(ws);
 
-                 char hello[96];
-                 int n = std::snprintf(hello, sizeof hello,
-                                       "{\"t\":\"welcome\",\"id\":%u,\"w\":%d,\"h\":%d}",
-                                       data->snakeId, static_cast<int>(World::kWidth),
-                                       static_cast<int>(World::kHeight));
-                 ws->send(std::string_view(hello, static_cast<size_t>(n)), uWS::OpCode::TEXT);
+                 ws->send(welcomeMessage(data->snakeId, static_cast<uint16_t>(World::kWidth),
+                                         static_cast<uint16_t>(World::kHeight)),
+                          uWS::OpCode::BINARY);
 
                  logMsg(LogLevel::Info, "player %u joined (%zu snakes)", data->snakeId,
                         game.world.snakes().size());
              },
          .message =
              [](auto *ws, std::string_view msg, uWS::OpCode op) {
-                 if (op != uWS::OpCode::TEXT) return;
-                 if (isRespawnRequest(msg)) {
-                     // ignored unless this connection's snake is dead
-                     game.world.respawnSnake(ws->getUserData()->snakeId);
-                     return;
+                 // every frame must be exactly an input or a respawn frame (see protocol.h);
+                 // anything else, including text frames, is dropped and counted
+                 const ClientMessage message =
+                     (op == uWS::OpCode::BINARY) ? parseClientMessage(msg) : ClientMessage{};
+                 const uint32_t id = ws->getUserData()->snakeId;
+                 switch (message.kind) {
+                     case ClientMessage::Kind::Input:
+                         game.world.setInput(id, message.angle, message.boost);
+                         break;
+                     case ClientMessage::Kind::Respawn:
+                         // ignored unless this connection's snake is dead
+                         game.world.respawnSnake(id);
+                         break;
+                     case ClientMessage::Kind::Invalid:
+                         ++game.rejectedInputs;  // counted in the once-per-second stats line
+                         break;
                  }
-                 float angle = 0.f;
-                 bool boost = false;
-                 if (!parseInput(msg, angle, boost)) {
-                     ++game.rejectedInputs;  // dropped; counted in the once-per-second stats line
-                     return;
-                 }
-                 game.world.setInput(ws->getUserData()->snakeId, angle, boost);
              },
          .close =
              [](auto *ws, int, std::string_view) {
