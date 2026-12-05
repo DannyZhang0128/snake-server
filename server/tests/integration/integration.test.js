@@ -236,3 +236,27 @@ test("a snake that hits the wall dies, is told so, and can respawn", async () =>
   client.ws.close();
   observer.ws.close();
 });
+
+test("consecutive real updates line up point by point, which is what interpolation relies on", async () => {
+  const client = await connect();
+  await waitFor(() => mySnake(client), 2000, "our snake to appear in the state");
+  const mine = [];
+  client.ws.on("message", (data, isBinary) => {
+    const msg = isBinary ? decodeServerMessage(data) : null;
+    const me = msg && msg.t === "state" && client.welcome && msg.snakes.find((s) => s.id === client.welcome.id);
+    if (me) mine.push(me);
+  });
+  await waitFor(() => mine.length >= 15, 3000, "15 updates");
+  client.ws.close();
+
+  // Point i of one update is point i + 1 of the next: the body shifts back by one point per tick.
+  let pairs = 0;
+  for (let k = 1; k < mine.length; k++) {
+    const a = mine[k - 1].p, b = mine[k].p;
+    for (let i = 0; i < Math.min(a.length, b.length - 1); i++) {
+      assert.deepEqual(b[i + 1], a[i], `update ${k}, point ${i}`);
+    }
+    pairs++;
+  }
+  assert.ok(pairs >= 14);
+});

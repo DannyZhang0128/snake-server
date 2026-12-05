@@ -29,6 +29,9 @@ Steps 7 to 9 and 13 to 19 need two browser tabs (or windows) open at the same ti
 | 19 | With two tabs, drive one snake more than about 1,000 units away from the other (about 5 seconds of straight driving) | The far snake disappears from the other tab; it comes back when you get close again | |
 | 20 | Watch the edges of your window while driving across the map | Snakes and food appear and disappear outside the visible window, never popping in or out inside it | |
 | 21 | Open the browser developer tools, go to Network, WS, click the connection, and look at Messages | The frames from the server are binary, each a few KB at most (about 20 per second), and the frames you send are 4 bytes | |
+| 22 | Drive in a straight line and watch the snake and the grid lines | Movement looks continuous: no stepping or stuttering, even though the server only sends 20 updates per second | |
+| 23 | Open http://localhost:8000/?delay=0 and drive the same way | Interpolation is off: the HUD says "interp: off" and movement visibly steps 20 times per second. Reload without `?delay=0` to compare | |
+| 24 | Leave the page open for a minute while playing normally | The HUD's "late frames" stays at or very near 0/s. If it climbs, try `?delay=150` | |
 
 ## Failures found and follow-ups
 

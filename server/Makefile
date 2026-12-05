@@ -40,7 +40,7 @@ test-unit: tests/unit_tests
 # Needs Node 18+. Starts the real server binary and talks to it over WebSocket, and checks
 # the browser client's logic against a fake canvas.
 test-integration: server
-> cd tests/integration && npm ci --silent && node --test integration.test.js client.test.js protocol.test.js
+> cd tests/integration && npm ci --silent && node --test integration.test.js client.test.js protocol.test.js interp.test.js
 
 # The load tester's helper functions (Node 18+).
 test-bots:
