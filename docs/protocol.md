@@ -76,6 +76,27 @@ died, like the client's camera does.
 The box is about 2000 by 1300 units, so a browser window bigger than that would show empty strips
 at its edges.
 
+## What the client does with updates
+
+The page does not draw each state the moment it arrives, because 20 updates per second looks choppy
+on a 60 Hz screen. `client/interp.js` keeps the last few states with the time each arrived and draws
+the world as it was 100 ms ago, blended between the two states around that moment.
+
+- Point `i` of a snake is where its head was `i` ticks ago, so point `i` of one state and point `i`
+  of the next are neighbours on the same path. Blending them point by point slides the whole body
+  along its path. The integration tests check this against the real server.
+- A snake that is new to the view is drawn as it is, and a snake whose head jumped more than
+  100 units between two states (a respawn) is not blended, so nothing slides across the map.
+- Food comes from the older of the two states, so it disappears when the blended head reaches the
+  place where it was eaten.
+- If the next state is late, the newest one is shown again. The HUD counts these "late frames".
+- `?delay=N` in the page address sets the delay in milliseconds (default 100, at most 500);
+  `?delay=0` turns interpolation off.
+
+The cost is that everything on screen, including your own snake, is about 100 ms older than the
+server's world. Inputs are still sent immediately, but you see their effect about 100 ms later than
+you would without interpolation.
+
 ## An example
 
 A snake with id 1 and length 10 that has moved two steps east from (1000, 1000), with no food in

@@ -10,10 +10,11 @@ const path = require("node:path");
 const HTML = fs.readFileSync(path.join(__dirname, "..", "..", "..", "client", "index.html"), "utf8");
 const SCRIPT = HTML.match(/<script>([\s\S]*)<\/script>/)[1];  // the inline script
 const PROTOCOL = fs.readFileSync(path.join(__dirname, "..", "..", "..", "client", "protocol.js"), "utf8");
+const INTERP = fs.readFileSync(path.join(__dirname, "..", "..", "..", "client", "interp.js"), "utf8");
 const { encodeServerMessage } = require("./frames.js");
 
 // Loads a fresh copy of the client and returns helpers to drive it.
-function loadClient() {
+function loadClient(search = "") {
   const handlers = {};
   const sent = [];
   const texts = [];
@@ -43,7 +44,7 @@ function loadClient() {
     document: { getElementById: () => canvas },
     innerWidth: 800, innerHeight: 600,
     addEventListener: (type, fn) => { (handlers[type] = handlers[type] || []).push(fn); },
-    location: { search: "", hostname: "localhost" },
+    location: { search, hostname: "localhost" },
     WebSocket: FakeWebSocket,
     performance: { now: () => state.clock },
     requestAnimationFrame: () => {},
@@ -51,7 +52,8 @@ function loadClient() {
     URLSearchParams, JSON, Math, console,
   };
   vm.createContext(sandbox);
-  vm.runInContext(PROTOCOL, sandbox); // loaded before the inline script, like the <script src> tag
+  vm.runInContext(PROTOCOL, sandbox); // loaded before the inline script, like the <script src> tags
+  vm.runInContext(INTERP, sandbox);
   vm.runInContext(SCRIPT, sandbox);
   state.ws.onopen();
 
@@ -62,6 +64,7 @@ function loadClient() {
     deliver: (msg) => state.ws.onmessage({ data: encodeServerMessage(msg).buffer }),
     deliverRaw: (data) => state.ws.onmessage({ data }),
     inputTimer: () => intervals.find((i) => i.ms === 50).fn(),
+    intervalFns: () => intervals,
     wasClosed: () => state.closed,
     binaryType: () => state.ws.binaryType,
     frame: () => { texts.length = 0; translates.length = 0; vm.runInContext("draw()", sandbox); },
@@ -136,6 +139,7 @@ test("a state that contains our snake again ends the dead state", () => {
   assert.equal(c.get("dead"), true);
 
   c.deliver({ t: "state", snakes: [snake(7, 2500, 2500), snake(8, 1620, 900)], food: [] });
+  c.setClock(5200); // the page draws the world 100 ms in the past, so the new snake shows up a moment later
   c.frame();
   assert.equal(c.get("dead"), false);
   assert.ok(!c.texts.includes("You died"));
@@ -205,4 +209,61 @@ test("the page asks for binary frames as ArrayBuffers", () => {
   // without this a real browser delivers frames as Blobs, which the decoder cannot read, and the
   // page would silently show nothing (the fake WebSocket here can't reproduce that failure)
   assert.equal(loadClient().binaryType(), "arraybuffer");
+});
+
+// ---------- interpolation ----------
+
+// Steps the client clock and delivers a state in which our snake (id 7) is at x. The camera keeps
+// our head at the screen center (800 x 600), so translate()'s first value is 400 - headX.
+const stateAt = (x) => ({ t: "state", snakes: [snake(7, x, 900)], food: [] });
+function cameraHeadX(c) { return 400 - c.translates[0][0]; }
+
+test("the camera moves smoothly between two server updates", () => {
+  const c = loadClient();
+  c.deliver({ t: "welcome", id: 7, w: 4000, h: 4000 });
+  c.setClock(1000); c.deliver(stateAt(1500));
+  c.setClock(1050); c.deliver(stateAt(1510));
+  c.setClock(1125); c.frame(); // draws the world as of 1025: half way between the two updates
+  assert.ok(Math.abs(cameraHeadX(c) - 1505) < 1e-9, `camera head x ${cameraHeadX(c)}`);
+  c.setClock(1150); c.frame(); // as of 1050: exactly the newer update
+  assert.ok(Math.abs(cameraHeadX(c) - 1510) < 1e-9, `camera head x ${cameraHeadX(c)}`);
+});
+
+test("with ?delay=0 the page draws the newest update as it did before interpolation", () => {
+  const c = loadClient("?delay=0");
+  c.deliver({ t: "welcome", id: 7, w: 4000, h: 4000 });
+  c.setClock(1000); c.deliver(stateAt(1500));
+  c.setClock(1050); c.deliver(stateAt(1510));
+  c.setClock(1075); c.frame();
+  assert.equal(cameraHeadX(c), 1510);
+  assert.ok(c.texts.includes("interp: off"), `HUD text: ${c.texts}`);
+});
+
+test("the HUD shows the interpolation delay and counts frames drawn without a newer update", () => {
+  const c = loadClient();
+  c.deliver({ t: "welcome", id: 7, w: 4000, h: 4000 });
+  c.setClock(1000); c.deliver(stateAt(1500));
+  c.setClock(1300); c.frame(); // 300 ms later and no new update: this frame is late
+  c.frame();
+  assert.ok(c.texts.includes("interp: 100 ms, late frames: 0/s"), `HUD text: ${c.texts}`);
+  const secondTimer = c.intervalFns().find((i) => i.ms === 1000).fn;
+  secondTimer(); // the once-per-second statistics tick: the 2 late frames so far become the rate
+  c.frame();
+  assert.ok(c.texts.includes("interp: 100 ms, late frames: 2/s"), `HUD text: ${c.texts}`);
+});
+
+test("a respawn far from where we died does not slide the camera across the map", () => {
+  const c = loadClient();
+  c.deliver({ t: "welcome", id: 7, w: 4000, h: 4000 });
+  c.setClock(1000); c.deliver(stateAt(1500));
+  c.setClock(1050); c.deliver(stateAt(3000)); // same id, far away: a respawn
+  c.setClock(1125); c.frame();                // half way in time
+  assert.equal(cameraHeadX(c), 3000, "must jump, not blend through 2250");
+});
+
+test("a malformed ?delay= falls back to the default", () => {
+  for (const search of ["?delay=abc", "?delay=-5", "?delay=", "?delay=1e3", "?delay=99999"]) {
+    const c = loadClient(search);
+    assert.equal(c.get("interpDelay"), 100, search);
+  }
 });

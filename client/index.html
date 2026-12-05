@@ -13,6 +13,7 @@
 <body>
 <canvas id="c" role="img" aria-label="Multiplayer snake game. Steer with the mouse, hold the button or Space to boost."></canvas>
 <script src="protocol.js"></script>
+<script src="interp.js"></script>
 <script>
 const canvas = document.getElementById("c");
 const ctx = canvas.getContext("2d");
@@ -24,7 +25,9 @@ resize();
 //---------- state ----------
 let myId = null;
 const world = {w: 4000, h: 4000};
-let state = null;  //latest "state" message from the server
+const snapshots = [];  //recent "state" messages from the server, with the time each one arrived
+const interpDelay = parseInterpDelay(location.search);  //how far in the past we draw, in ms (see interp.js)
+let lateFrames = 0, lateRate = 0;  //frames drawn without a newer update to blend toward, and that count per second
 let connected = false;
 let protocolError = false;  //the server speaks a different protocol version than this page
 let dead = false;              //true from our "dead" message until we are back in the world state
@@ -36,6 +39,7 @@ let rxBytes = 0, rxMsgs = 0, rate = {kb: 0, msgs: 0};
 setInterval(() => {
   rate = {kb: rxBytes / 1024, msgs: rxMsgs};
   rxBytes = 0; rxMsgs = 0;
+  lateRate = lateFrames; lateFrames = 0;
 }, 1000);
 
 //---------- network ----------
@@ -57,7 +61,7 @@ ws.onmessage = (e) => {
     myId = m.id; world.w = m.w; world.h = m.h;
   } 
   else if(m.t === "state") {
-    state = m;
+    pushSnapshot(snapshots, performance.now(), m);
     //a state that contains our snake after we died means the respawn worked
     if(dead && m.snakes.some((s) => s.id === myId)) dead = false;
   }
@@ -107,6 +111,7 @@ function drawHud(me) {
     protocolError ? "PROTOCOL MISMATCH: reload the page" : connected ? "connected" : "DISCONNECTED",
     me ? "length: " + me.len : dead ? "you died" : "waiting for server...",
     "rx: " + rate.msgs + " msg/s, " + rate.kb.toFixed(1) + " KB/s",
+    interpDelay > 0 ? "interp: " + interpDelay + " ms, late frames: " + lateRate + "/s" : "interp: off",
   ];
   lines.forEach((t, i) => ctx.fillText(t, 12, 20 + i * 18));
 
@@ -128,10 +133,13 @@ function draw() {
   ctx.fillStyle = "#111";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-  const me = state && state.snakes.find((s) => s.id === myId);
+  //draw the world as it was interpDelay ms ago, blended between the two updates around that moment
+  const view = interpolateState(snapshots, performance.now() - interpDelay);
+  if(view && view.starved && interpDelay > 0) lateFrames++;
+  const me = view && view.snakes.find((s) => s.id === myId);
   //Camera: keep our own head at the screen center. after we die it stays where we died.
   if(me) {camX = me.p[0][0]; camY = me.p[0][1];}
-  if(!state || camX === null) {drawHud(null); return;}  //nothing to draw yet
+  if(!view || camX === null) {drawHud(null); return;}  //nothing to draw yet
   const cx = camX, cy = camY;
   const vx0 = cx - canvas.width / 2, vy0 = cy - canvas.height / 2;
   const vx1 = vx0 + canvas.width,    vy1 = vy0 + canvas.height;
@@ -156,7 +164,7 @@ function draw() {
   //food on screen, drawn as one batched path
   ctx.fillStyle = "#e8c547";
   ctx.beginPath();
-  for(const [x, y] of state.food) {
+  for(const [x, y] of view.food) {
     if(x < vx0 || x > vx1 || y < vy0 || y > vy1) continue;
     ctx.moveTo(x + 5, y);
     ctx.arc(x, y, 5, 0, Math.PI * 2);
@@ -166,7 +174,7 @@ function draw() {
   //snakes
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
-  for (const s of state.snakes) {
+  for (const s of view.snakes) {
     ctx.strokeStyle = "hsl(" + hue(s.id) + ", 70%, 55%)";
     ctx.lineWidth = 16 + Math.min(s.len, 100) * 0.1;
     ctx.beginPath();
