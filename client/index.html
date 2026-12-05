@@ -1,15 +1,17 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Snake</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Snake Server: realtime multiplayer snake game</title>
+<meta name="description" content="A realtime multiplayer snake game with an authoritative C++ server, a binary WebSocket protocol and a Canvas2D browser client.">
 <style>
   html, body {margin: 0; height: 100%; overflow: hidden; background: #111;}
   canvas {display: block;}
 </style>
 </head>
 <body>
-<canvas id="c"></canvas>
+<canvas id="c" role="img" aria-label="Multiplayer snake game. Steer with the mouse, hold the button or Space to boost."></canvas>
 <script src="protocol.js"></script>
 <script>
 const canvas = document.getElementById("c");
