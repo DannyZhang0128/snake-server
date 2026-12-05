@@ -1,4 +1,4 @@
-# Snake Server
+# Snake Server: realtime multiplayer snake game
 
 A realtime multiplayer, Slither.io-style browser game. An authoritative C++ server (uWebSockets) runs the simulation; a Canvas2D browser client renders it. Personal learning project, work in progress.
 
